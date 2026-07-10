@@ -4,8 +4,8 @@ class_name SystemColor
 
 var bbcode : String = "system_color"
 
-func _process_custom_fx(char_fx : CharFXTransform):
-	var sysChromatics = char_fx.env.get("color")
+func _process_custom_fx(charFX : CharFXTransform):
+	var sysChromatics = charFX.env.get("color")
 
 	if !sysChromatics:
 		return false
@@ -24,6 +24,6 @@ func _process_custom_fx(char_fx : CharFXTransform):
 	if !color:
 		return false
 
-	char_fx.color = color
+	charFX.color = color
 
 	return true

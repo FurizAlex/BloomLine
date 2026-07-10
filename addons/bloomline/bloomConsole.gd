@@ -9,12 +9,25 @@ const CONSOLE_COLOR_INFO : String = &"console/color_info"
 const CONSOLE_COLOR_LITERAL : String = &"console/color_literal"
 const CONSOLE_TABSTOP : String = &"console/tabstop"
 
+const CVAR_NONE : int = 0
+const CVAR_CHEAT : int = 1
+const CVAR_ARCHIVE : int = 2
+
 const color_dictionary : Dictionary[String, Color] = {
 	CONSOLE_COLOR_ERROR: Color.LIGHT_CORAL,
 	CONSOLE_COLOR_INFO: Color.LIGHT_BLUE,
 	CONSOLE_COLOR_LITERAL: Color.PALE_GREEN,
 	CONSOLE_COLOR_WARNING: Color.LIGHT_GOLDENROD
 }
+
+var style_panel_bg      : Color = Color(0.151, 0.076, 0.318, 0.88)
+var style_input_bg      : Color = Color(0.068, 0.091, 0.216, 0.95)
+var style_border_color  : Color = Color(0.35, 0.55, 1.0, 0.6)
+var style_border_width  : int   = 1
+var style_corner_radius : int   = 0
+var style_text_color    : Color = Color(0.714, 0.851, 0.851, 1.0)
+var style_font          : Font  = preload("res://addons/bloomline/font/Mechanical.otf")
+var style_font_size     : int   = 15
 
 var enabled : bool = true
 var enableOnReleaseBuild : bool = false : set = setEnableOnReleaseBuild
@@ -29,10 +42,12 @@ var console_full_screen : bool = false
 
 var consoleTweenTime : float = 5
 
+var backgroundRect : TextureRect = TextureRect.new()
+var logoRect : TextureRect = TextureRect.new()
+
 signal consoleOpened
 signal consoleClosed
 signal console_unknown_command
-
 
 class ConsoleCommand:
 	var function : Callable
@@ -45,6 +60,17 @@ class ConsoleCommand:
 		arguments = in_arguments
 		required = in_required
 		description = in_description
+		
+class ConVar:
+	var value : String
+	var default_value : String
+	var flags : int
+	var description : String
+	func _init(v: String, def: String, f: int, d: String):
+		value = v
+		default_value = def
+		flags = f
+		description = d
 
 var theme : Theme
 var canvas_layer : CanvasLayer = CanvasLayer.new()
@@ -55,15 +81,49 @@ var vBoxContainer : VBoxContainer = VBoxContainer.new()
 var richLabel : RichTextLabel = RichTextLabel.new()
 var panel : Panel = Panel.new()
 var lineEdit : LineEdit = LineEdit.new()
+var suggestionList : ItemList = ItemList.new()
+var ghostLabel : Label = Label.new()
+var currentSuggestions : PackedStringArray = []
 
 var consoleCommands : Dictionary[String, ConsoleCommand] = {}
+var consoleVars : Dictionary[String, ConVar] = {}
 var commandParameters : Dictionary[String, PackedStringArray] = {}
 var consoleHistory : Array[String] = []
 var consoleHistory_index : int = 0
 var wasPausedAlready : bool = false
 
+var keyBinds : Dictionary[String, String] = {}
+var _pendingCVarValues : Dictionary[String, String] = {}
+
 var tab_string : String = "    "
 var text_block_cache : Array[String]
+
+func _apply_style() -> void:
+	var panel_style := StyleBoxFlat.new()
+	panel_style.bg_color = style_panel_bg
+	panel_style.set_corner_radius_all(style_corner_radius)
+	panel_style.set_border_width_all(style_border_width)
+	panel_style.border_color = style_border_color
+	panel.add_theme_stylebox_override("panel", panel_style)
+
+	var input_style := StyleBoxFlat.new()
+	input_style.bg_color = style_input_bg
+	input_style.set_corner_radius_all(style_corner_radius)
+	input_style.content_margin_left = 8
+	input_style.content_margin_top = 4
+	input_style.content_margin_bottom = 4
+	lineEdit.add_theme_stylebox_override("normal", input_style)
+	lineEdit.add_theme_stylebox_override("focus", input_style)
+	lineEdit.add_theme_color_override("font_color", style_text_color)
+
+	richLabel.add_theme_color_override("default_color", style_text_color)
+
+	if style_font:
+		richLabel.add_theme_font_override("normal_font", style_font)
+		richLabel.add_theme_font_override("mono_font", style_font)
+		lineEdit.add_theme_font_override("font", style_font)
+	if style_font_size > 0:
+		fontSize = style_font_size
 
 ## Usage: Console.add_command("command_name", <function to call>, <number of arguments or array of argument names>, <required number of arguments>, "Help description")
 func add_command(command_name : String, function : Callable, arguments = [], required: int = 0, description : String = "") -> void:
@@ -98,6 +158,42 @@ func remove_command(command_name : String) -> void:
 func add_command_autocomplete_list(command_name : String, param_list : PackedStringArray):
 	commandParameters[command_name] = param_list
 
+## Use CVAR_CHEATS to essentially be a sv_cheats sudo-replacement ig
+func add_cvar(name: String, default_value, flags: int = CVAR_NONE, description: String = "") -> void:
+	var def_str = str(default_value)
+	var initial_str = def_str
+	if _pendingCVarValues.has(name):
+		initial_str = _pendingCVarValues[name]
+		_pendingCVarValues.erase(name)
+	consoleVars[name] = ConVar.new(initial_str, def_str, flags, description)
+
+func remove_cvar(name: String) -> void:
+	consoleVars.erase(name)
+	
+func get_cvar(name: String) -> String:
+	if consoleVars.has(name):
+		return consoleVars[name].value
+	return ""
+	
+func get_cvar_bool(name: String) -> bool:
+	var v = get_cvar(name)
+	return v == "1" or v.to_lower() == "true"
+
+func get_cvar_int(name: String) -> int:
+	return int(get_cvar(name))
+
+func get_cvar_float(name: String) -> float:
+	return float(get_cvar(name))
+	
+func set_cvar(name: String, value: String, force: bool = false) -> bool:
+	if not consoleVars.has(name):
+		return false
+	var cvar: ConVar = consoleVars[name]
+	if (cvar.flags & CVAR_CHEAT) and not force and get_cvar("sv_cheats") != "1":
+		print_error("\"%s is not allowed unless sv_cheats is 1." % name)
+		return false
+	cvar.value = value
+	return true
 
 func _enter_tree() -> void:
 	var consoleHistory_file := FileAccess.open("user://consoleHistory.txt", FileAccess.READ)
@@ -107,10 +203,30 @@ func _enter_tree() -> void:
 			if (line.length()):
 				add_input_history(line)
 
+	# Load saved keybinds
+	var binds_file := FileAccess.open("user://binds.cfg", FileAccess.READ)
+	if (binds_file):
+		while (!binds_file.eof_reached()):
+			var line := binds_file.get_line()
+			if ("=" in line):
+				var parts := line.split("=", true, 1)
+				keyBinds[parts[0]] = parts[1]
+
+	# Load archived ConVar values into a pending buffer; add_cvar() applies
+	# them the moment each cvar is actually registered.
+	var cvar_file := FileAccess.open("user://cvars.cfg", FileAccess.READ)
+	if (cvar_file):
+		while (!cvar_file.eof_reached()):
+			var line := cvar_file.get_line()
+			if ("=" in line):
+				var parts := line.split("=", true, 1)
+				_pendingCVarValues[parts[0]] = parts[1]
+
 	if ProjectSettings.has_setting(CONSOLE_THEME):
 		theme = load(ProjectSettings.get_setting(CONSOLE_THEME))
 		if theme:
 			vBoxContainer.theme = theme
+			suggestionList.theme = theme
 
 	if ProjectSettings.has_setting(CONSOLE_TABSTOP):
 		tab_string = ""
@@ -133,24 +249,51 @@ func _enter_tree() -> void:
 	richLabel.scroll_following = true
 	richLabel.anchor_right = 1.0
 	richLabel.anchor_bottom = 1.0
-	richLabel.install_effect(preload("res://addons/bloomline/sysChromatics.gd").new())
 	panel.add_child(richLabel)
 	richLabel.append_text("BloomLine.\n")
 	lineEdit.anchor_right = 1.0
 	lineEdit.placeholder_text = "Enter \"help\" for instructions"
 	if fontSize > 0:
-		lineEdit.add_theme_fontSize_override("fontSize", fontSize)
+		lineEdit.add_theme_font_size_override("fontSize", fontSize)
 	vBoxContainer.add_child(lineEdit)
 	lineEdit.text_submitted.connect(_on_text_entered)
-	lineEdit.text_changed.connect(_on_lineEdit_text_changed)
+	lineEdit.text_changed.connect(_update_suggestions)
+	_apply_style()
 	vBoxContainer.visible = false
 	process_mode = PROCESS_MODE_ALWAYS
 
+	suggestionList.top_level = true
+	suggestionList.visible = false
+	suggestionList.focus_mode = Control.FOCUS_NONE
+	suggestionList.custom_minimum_size = Vector2(300, 0)
+	suggestionList.same_column_width = true
+	suggestionList.item_activated.connect(_on_suggestion_activated)
+	canvas_layer.add_child(suggestionList)
+
+	ghostLabel.top_level = true
+	ghostLabel.visible = false
+	ghostLabel.modulate = Color(1, 1, 1, 0.35)
+	ghostLabel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	canvas_layer.add_child(ghostLabel)
+	
+	backgroundRect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	backgroundRect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	backgroundRect.modulate = Color(1, 1, 1, 0.12)
+	backgroundRect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	panel.add_child(backgroundRect)
+	panel.move_child(backgroundRect, 0)
+
+	logoRect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT
+	logoRect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	logoRect.custom_minimum_size = Vector2(32, 32)
+	logoRect.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+	logoRect.position -= Vector2(40, -8)
+	panel.add_child(logoRect)
 
 ## Get the scale of the console from the settings -- if this is not in the system settings return a default value
 func _get_consoleScale_setting() -> float:
 	if ProjectSettings.has_setting(CONSOLE_SCALE):
-		return ProjectSettings.get_setting(CONSOLE_SCALE)
+		return float(ProjectSettings.get_setting(CONSOLE_SCALE))
 
 	return 1.0
 
@@ -180,19 +323,19 @@ func _get_console_width() -> float:
 func _set_fontSize(value: int) -> void:
 	fontSize = value
 	if value > 0:
-		lineEdit.add_theme_fontSize_override("fontSize", fontSize)
-		richLabel.add_theme_fontSize_override("normal_fontSize", fontSize)
-		richLabel.add_theme_fontSize_override("bold_fontSize", fontSize)
-		richLabel.add_theme_fontSize_override("bold_italics_fontSize", fontSize)
-		richLabel.add_theme_fontSize_override("italics_fontSize", fontSize)
-		richLabel.add_theme_fontSize_override("mono_fontSize", fontSize)
+		lineEdit.add_theme_font_size_override("fontSize", fontSize)
+		richLabel.add_theme_font_size_override("normal_fontSize", fontSize)
+		richLabel.add_theme_font_size_override("bold_fontSize", fontSize)
+		richLabel.add_theme_font_size_override("bold_italics_fontSize", fontSize)
+		richLabel.add_theme_font_size_override("italics_fontSize", fontSize)
+		richLabel.add_theme_font_size_override("mono_fontSize", fontSize)
 	else:
-		lineEdit.remove_theme_fontSize_override("fontSize")
-		richLabel.remove_theme_fontSize_override("normal_fontSize")
-		richLabel.remove_theme_fontSize_override("bold_fontSize")
-		richLabel.remove_theme_fontSize_override("bold_italics_fontSize")
-		richLabel.remove_theme_fontSize_override("italics_fontSize")
-		richLabel.remove_theme_fontSize_override("mono_fontSize")
+		lineEdit.remove_theme_font_size_override("fontSize")
+		richLabel.remove_theme_font_size_override("normal_fontSize")
+		richLabel.remove_theme_font_size_override("bold_fontSize")
+		richLabel.remove_theme_font_size_override("bold_italics_fontSize")
+		richLabel.remove_theme_font_size_override("italics_fontSize")
+		richLabel.remove_theme_font_size_override("mono_fontSize")
 
 
 func _exit_tree() -> void:
@@ -205,6 +348,17 @@ func _exit_tree() -> void:
 				consoleHistory_file.store_line(line)
 			write_index += 1
 
+	var binds_file := FileAccess.open("user://binds.cfg", FileAccess.WRITE)
+	if (binds_file):
+		for key_name in keyBinds:
+			binds_file.store_line("%s=%s" % [key_name, keyBinds[key_name]])
+
+	var cvar_file := FileAccess.open("user://cvars.cfg", FileAccess.WRITE)
+	if (cvar_file):
+		for name in consoleVars:
+			var cvar : ConVar = consoleVars[name]
+			if (cvar.flags & CVAR_ARCHIVE):
+				cvar_file.store_line("%s=%s" % [name, cvar.value])
 
 func _ready() -> void:
 	vBoxContainer.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST # For that retro look.
@@ -223,7 +377,9 @@ func _ready() -> void:
 	add_command("pause", pause, 0, 0, "Pauses node processing.")
 	add_command("unpause", unpause, 0, 0, "Unpauses node processing.")
 	add_command("exec", exec, 1, 1, "Execute a script.")
-
+	add_command("fps", cmd_fps, 0, 0, "Prints current FPS and frame time.")
+	add_command("stats", cmd_stats, 0, 0, "Prints object/node/draw call counts.")
+	add_command("mem", cmd_mem, 0, 0, "Prints current memory usage.")
 
 func _input(event : InputEvent) -> void:
 	if (event is InputEventKey):
@@ -336,10 +492,10 @@ func autocomplete() -> void:
 
 
 func reset_autocomplete() -> void:
-	suggestions.clear()
-	current_suggest = 0
-	suggesting = false
-
+	suggestionList.visible = false
+	suggestionList.clear()
+	ghostLabel.visible = false
+	currentSuggestions.clear()
 
 func toggle_size() -> void:
 	console_full_screen = !console_full_screen
@@ -383,28 +539,24 @@ func scroll_to_bottom() -> void:
 	scroll.value = scroll.max_value - scroll.page
 
 
+func _tag(color_key: String) -> String:
+	var c : Color = color_dictionary.get(color_key, Color.WHITE)
+	return "[color=#%s]" % c.to_html(false)
+
 func print_error(text : Variant, print_godot := false) -> void:
-	var _color : Color = Color.LIGHT_CORAL
 	if not text is String:
 		text = str(text)
-
-	print_line("%s[system_color color=CONSOLE_COLOR_ERROR]ERROR:[/system_color] %s" % [tab_string, text], print_godot)
-
+	print_line("%s%sERROR:[/color] %s" % [tab_string, _tag(CONSOLE_COLOR_ERROR), text], print_godot)
 
 func print_info(text : Variant, print_godot := false) -> void:
-	var _color : Color = Color.LIGHT_BLUE
 	if not text is String:
 		text = str(text)
-
-	print_line("%s[system_color color=CONSOLE_COLOR_INFO]INFO:[/system_color] %s" % [tab_string, text], print_godot)
-
+	print_line("%s%sINFO:[/color] %s" % [tab_string, _tag(CONSOLE_COLOR_INFO), text], print_godot)
 
 func print_warning(text : Variant, print_godot := false) -> void:
-	var _color : Color = Color.LIGHT_GOLDENROD
 	if not text is String:
 		text = str(text)
-
-	print_line("%s[system_color color=CONSOLE_COLOR_WARNING]WARNING:[/system_color] %s" % [tab_string, text], print_godot)
+	print_line("%s%sWARNING:[/color] %s" % [tab_string, _tag(CONSOLE_COLOR_WARNING), text], print_godot)
 
 func print_line(text : Variant, print_godot := false) -> void:
 	if not text is String:
@@ -454,6 +606,60 @@ func parse_line_input(text : String) -> PackedStringArray:
 	out_array.push_back(token)
 	return out_array
 
+func run_line(text: String, echo: bool = true) -> void:
+	if (text.strip_edges().is_empty()):
+		return
+ 
+	if (echo):
+		print_line("[i]> " + text + "[/i]")
+ 
+	var text_split := parse_line_input(text)
+	var text_command := text_split[0]
+	var arguments := text_split.slice(1)
+ 
+	if (text_command == "bind"):
+		if (text_split.size() < 3):
+			print_error("Usage: bind <key> <command>")
+		else:
+			var key_name : String = text_split[1].to_lower()
+			var cmd_str := " ".join(Array(text_split.slice(2)))
+			keyBinds[key_name] = cmd_str
+			print_line("Bound '%s' to '%s'" % [key_name, cmd_str])
+		return
+
+	if (text_command == "calc"):
+		var expression := ""
+		for word in arguments:
+			expression += word
+		calculate(expression)
+		return
+ 
+	if (consoleVars.has(text_command)):
+		if (arguments.size() == 0):
+			var cvar : ConVar = consoleVars[text_command]
+			print_line("\"%s\" = \"%s\"  ( def. \"%s\" )  %s" % [text_command, cvar.value, cvar.default_value, cvar.description])
+		else:
+			var new_value := " ".join(Array(arguments))
+			set_cvar(text_command, new_value)
+		return
+ 
+	if (consoleCommands.has(text_command)):
+		var console_command : ConsoleCommand = consoleCommands[text_command]
+ 
+		if (arguments.size() < console_command.required):
+			print_error("Too few arguments! Required < %d >" % console_command.required)
+			return
+		elif (arguments.size() > console_command.arguments.size()):
+			arguments.resize(console_command.arguments.size())
+ 
+		while (arguments.size() < console_command.arguments.size()):
+			arguments.append("")
+ 
+		console_command.function.callv(arguments)
+	else:
+		console_unknown_command.emit(text_command)
+		print_error("Command not found.")
+
 
 func _on_text_entered(new_text : String) -> void:
 	scroll_to_bottom()
@@ -464,37 +670,105 @@ func _on_text_entered(new_text : String) -> void:
 
 	if not new_text.strip_edges().is_empty():
 		add_input_history(new_text)
-		print_line("[i]> " + new_text + "[/i]")
-		var text_split := parse_line_input(new_text)
-		var text_command := text_split[0]
+		run_line(new_text, true)
 
-		if consoleCommands.has(text_command):
-			var arguments := text_split.slice(1)
-			var console_command : ConsoleCommand = consoleCommands[text_command]
+func _update_suggestions(new_text: String) -> void:
+	currentSuggestions.clear()
+	ghostLabel.visible = false
+	if new_text == "":
+		suggestionList.visible = false
+		suggestionList.clear()
+		return
+	if " " in new_text:
+		var parts = new_text.split(" ", false)
+		var command_name: String = parts[0] if parts.size() > 0 else ""
+		var argument_query: String = parts[1] if parts.size() > 1 else ""
+		if commandParameters.has(command_name):
+			for param in commandParameters[command_name]:
+				if String(param).to_lower().begins_with(argument_query.to_lower()):
+					currentSuggestions.append("%s %s" % [command_name, param])
+	else:
+		var all_names: Array[String] = []
+		for name in consoleCommands.keys():
+			if !consoleCommands[name].hidden:
+				all_names.append(name)
+		for name in consoleVars.keys():
+			all_names.append(name)
+		all_names.sort()
+		for name in all_names:
+			if name.to_lower().begins_with(new_text.to_lower()):
+				currentSuggestions.append(name)
+	if currentSuggestions.is_empty():
+		suggestionList.visible = false
+		suggestionList.clear()
+		return
+	suggestionList.clear()
+	for s in currentSuggestions:
+		suggestionList.add_item(s)
+	suggestionList.select(0)
+	_position_suggestion_ui()
+	suggestionList.visible = true
+	_update_ghost_label(new_text)
 
-			# calc is a especial command that needs special treatment
-			if (text_command.match("calc")):
-				var expression := ""
-				for word in arguments:
-					expression += word
-				console_command.function.callv([expression])
-				return
+func _move_suggestion_selection(direction: int) -> void:
+	if currentSuggestions.is_empty():
+		return
+	var selected = suggestionList.get_selected_items()
+	var cur: int = selected[0] if selected.size() > 0 else 0
+	cur = (cur + direction + currentSuggestions.size()) % currentSuggestions.size()
+	suggestionList.select(cur)
+	suggestionList.ensure_current_is_visible()
+	
+func _update_ghost_label(typed_text: String) -> void:
+	if currentSuggestions.is_empty():
+		ghostLabel.visible = false
+		return
+	var top: String = currentSuggestions[0]
+	if !top.to_lower().begins_with(typed_text.to_lower()):
+		ghostLabel.visible = false
+		return
+	var remaining = top.substr(typed_text.length())
+	if remaining == "":
+		ghostLabel.visible = false
+		return
+	var font = lineEdit.get_theme_font("font")
+	var font_size = lineEdit.get_theme_font_size("font_size")
+	if font == null || font_size <= 0:
+		ghostLabel.visible = false
+		return
+	ghostLabel.add_theme_font_override("font", font)
+	ghostLabel.add_theme_font_size_override("font_size", font_size)
+	ghostLabel.text = remaining
+	
+	var typedWidth = font.get_string_size(typed_text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+	var left_margin = 4.0
+	var style = lineEdit.get_theme_stylebox("normal")
+	if style:
+		left_margin = style.content_margin_left
+	var lineRect = lineEdit.get_global_rect()
+	ghostLabel.position = Vector2(
+		lineRect.position.x + left_margin + typedWidth,
+		lineRect.position.y +  (lineRect.size.y - fontSize) / 2.0 - 2
+	)
+	ghostLabel.visible = true
 
-			if (arguments.size() < console_command.required):
-				print_error("Too few arguments! Required < %d >" % console_command.required)
-				return
-			elif (arguments.size() > console_command.arguments.size()):
-				arguments.resize(console_command.arguments.size())
+func _position_suggestion_ui() -> void:
+	var lineRect = lineEdit.get_global_rect()
+	var itemHeight = 20
+	var height: float = min(currentSuggestions.size(), 8) * itemHeight + 8
+	suggestionList.size = Vector2(lineRect.size.x, height)
+	suggestionList.position = Vector2(lineRect.position.x, lineRect.position.y - height)
 
-			# Functions fail to call if passed the incorrect number of arguments, so fill out with blank strings.
-			while (arguments.size() < console_command.arguments.size()):
-				arguments.append("")
+func _on_suggestion_activated(index: int) -> void:
+	_accept_suggestion(index)
 
-			console_command.function.callv(arguments)
-		else:
-			console_unknown_command.emit(text_command)
-			print_error("Command not found.")
-
+func _accept_suggestion(index: int) -> void:
+	if index < 0 || index >= currentSuggestions.size():
+		return
+	lineEdit.text = currentSuggestions[index] + " "
+	lineEdit.caret_column = lineEdit.text.length()
+	reset_autocomplete()
+	lineEdit.grab_focus()
 
 func _on_lineEdit_text_changed(new_text : String) -> void:
 	reset_autocomplete()
@@ -536,6 +810,17 @@ func help() -> void:
 		[system_color color=CONSOLE_COLOR_INFO]~[/system_color] or [system_color color=CONSOLE_COLOR_INFO]Esc[/system_color] key to close the console
 		[system_color color=CONSOLE_COLOR_INFO]Tab[/system_color] key to autocomplete, [system_color system_color=CONSOLE_COLOR_INFO]Tab[/system_color] again to cycle between matching suggestions\n\n")
 
+func cmd_fps() -> void:
+	print_line("FPS: %d (%.2f ms/frame)" % [Engine.get_frames_per_second(), 1000.0 / max(Engine.get_frames_per_second(), 1)])
+
+func cmd_stats() -> void:
+	print_line("Nodes: %d" % get_tree().get_node_count())
+	print_line("Objects: %d" % Performance.get_monitor(Performance.OBJECT_COUNT))
+	print_line("Draw calls: %d" % Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME))
+	print_line("Orphan nodes: %d" % Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
+
+func cmd_mem() -> void:
+	print_line("Static memory: %.2f MB" % (Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0))
 
 func calculate(command : String) -> void:
 	var expression := Expression.new()
